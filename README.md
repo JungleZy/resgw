@@ -1,6 +1,6 @@
 # 住宅代理网关
 
-**0.10.0** 适用于 x86_64 的 ImmortalWrt 25.12.2。每台设备单独保存住宅代理。空名单时不接管任何设备。插件不替你修改 LAN、WAN、DHCP、系统 DNS 或 OpenClash 配置。
+**0.10.0** 适用于 x86_64 的 ImmortalWrt 25.12.2。每台设备单独保存住宅代理。空名单时不接管任何设备。插件不替你修改 LAN、WAN、DHCP、系统 DNS 或 OpenClash 配置。源码仓库位于 [JungleZy/resgw](https://github.com/JungleZy/resgw)。
 
 | 设备和目标 | 路径 |
 | --- | --- |
@@ -9,6 +9,13 @@
 | 已放行，其他 TCP 和允许的 UDP | 网关 → 指定首跳（OpenClash 专用组或自管 VPS）→ 该设备的住宅代理 → 目标 |
 | 已放行，首跳无法确认或不可用 | 进入阻断状态后，外网、普通 DNS 与白名单一并阻断。仍可访问本机管理页。 |
 | 已放行，首跳正常，住宅代理故障 | 住宅连接失败。不会改用机场单独出网或绕过机场直连住宅。 |
+
+## 运行架构
+
+- 每台已放行设备拥有独立的 TCP lane、住宅连接池、UDP 入口、配置目录和状态文件。TCP 连接池提前完成 OpenClash 首跳和住宅 SOCKS5 认证，网站目标确认成功后才交付给设备核心。
+- TCP 新连接的 VLESS 解析、住宅 CONNECT 和重试由固定数量的 setup worker 处理。握手完成后，两端 socket 交给该 lane 的 Linux epoll 事件循环。一个 reactor 管理该设备的全部活动 TCP 流，使用有界双向缓冲并处理半关闭，不为每条 TCP 流创建 relay 线程。
+- UDP 会话保留独立生命周期和预算。每个会话使用一个带 poll 的转发 worker，住宅控制连接、首跳控制连接和 UDP 会话都计入全局租约。
+- `/var/run/resgw/budget` 使用跨进程租约记录 TCP、UDP、预热和长期 worker 资源。进程退出后，后续租约获取会清理失效 owner。状态采集器在后台生成原子状态快照，LuCI 请求只读取快照。
 
 ## 接线与安装
 
@@ -178,9 +185,27 @@ proxy-groups:
 
 ```powershell
 rustup target add x86_64-unknown-linux-musl
-cargo test --locked --manifest-path openwrt/Cargo.toml
-cargo build --locked --release --manifest-path openwrt/Cargo.toml
-python openwrt/package.py --bundle
+cargo fmt --all
+cargo test --locked
+cargo test --locked --release
+cargo clippy --locked --all-targets -- -D warnings
+python package.py --bundle
 ```
 
-构建脚本使用 Windows Rust 工具链和自带链接器生成路由器所需的静态程序。路由器无需另装 SQLite。首次运行下载并校验固定版本的 [Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35)、其许可证和 [ImmortalWrt 官方模块](https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/kmods/6.12.103-1-0413601b1c3f0490e17f340fe09229ea/)，之后可以复用缓存。输出在 `openwrt/target/dist/`。插件源码按 MIT 许可，独立核心和内核模块各自沿用上游许可。
+构建脚本使用 Windows Rust 工具链和 Zig 生成路由器所需的静态程序。路由器无需另装 SQLite。首次运行下载并校验固定版本的 [Mihomo v1.19.35](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35)、其许可证和 [ImmortalWrt 官方模块](https://downloads.immortalwrt.org/releases/25.12.2/targets/x86/64/kmods/6.12.103-1-0413601b1c3f0490e17f340fe09229ea/)，之后可以复用缓存。输出在 `target/dist/`。插件源码按 MIT 许可，独立核心和内核模块各自沿用上游许可。
+
+### Linux 侧验证
+
+仓库根目录可以运行以下检查。脚本语法检查覆盖 `root/` 和 `install.sh`。
+
+```sh
+cargo fmt --all
+cargo test --locked
+cargo test --locked --release
+cargo clippy --locked --all-targets -- -D warnings
+find root -type f \( -name '*.sh' -o -perm -u+x \) -print0 | xargs -0 -n1 sh -n
+sh -n install.sh
+PATH=/tmp/resgw-tools/zig:$PATH python package.py --bundle
+```
+
+TCP epoll 事件循环包含多连接双向转发测试。发布前还应使用生成的 `.sha256` 文件校验 `target/dist/` 中的两个包。构建缓存和发布包位于 `target/`，不会提交到仓库。
