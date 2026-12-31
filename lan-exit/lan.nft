@@ -1,0 +1,44 @@
+# 普通设备的透明入口排在住宅专用 TPROXY 之后。不要接管 LAN 服务与回包。
+add table inet lanexit
+delete table inet lanexit
+table inet lanexit {
+    set local4 {
+        type ipv4_addr
+        flags interval
+        elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+    }
+    chain pause {}
+    chain udp_in {
+        type filter hook prerouting priority -149; policy accept;
+        iifname != "br-lan" return
+        meta nfproto != ipv4 return
+        meta l4proto != udp return
+        meta mark != 0 return
+        ct direction reply return
+        udp dport 53 return
+        ip daddr @local4 return
+        fib daddr type != unicast return
+        jump pause
+        meta l4proto udp tproxy ip to :7895 meta mark set 17895 counter accept
+    }
+    chain dns6 {
+        type nat hook prerouting priority -105; policy accept;
+        iifname "br-lan" meta nfproto ipv6 meta l4proto {tcp,udp} th dport 53 counter redirect to :7874
+    }
+    chain dns_in {
+        type filter hook input priority -12; policy accept;
+        iifname "br-lan" meta l4proto { tcp, udp } th dport 53 counter reject
+    }
+    chain protect {
+        type filter hook forward priority -10; policy accept;
+        iifname != "br-lan" return
+        oifname != { "eth1", "pppoe-wan" } return
+        ct direction reply return
+        meta nfproto ipv6 counter reject with icmpv6 type no-route
+        ip daddr @local4 return
+        # 保留已获准的单一上游测试直连例外，由部署程序按原规则生成。
+        # KEEP-ORIGINAL-EXCEPTION
+        meta nfproto ipv4 meta l4proto udp counter reject
+        meta nfproto ipv4 meta l4proto tcp ct state new counter reject with tcp reset
+    }
+}

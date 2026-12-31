@@ -1,0 +1,158 @@
+#!/bin/sh /etc/rc.common
+
+START=18
+STOP=90
+USE_PROCD=1
+RUN=/var/run/resgw
+CORE=/usr/lib/resgw/mihomo
+FW=/usr/lib/resgw/firewall
+
+fail_resgw() {
+	printf '%s\n' "$1" > "$RUN/error"
+	logger -t resgw "$1"
+	return 1
+}
+
+start_status_collector() {
+	# 状态由独立采集器后台更新，LuCI 请求只读取快照，避免同步扫描全部设备。
+	procd_open_instance status
+	procd_set_param command /usr/lib/resgw/resgw-config status-collector
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+# SQLite 不可用时仅根据上次的保护名单阻断，不能把读失败当成空名单。
+read_plan() {
+	/usr/lib/resgw/resgw-config plan 2> "$RUN/check" && return 0
+	local saved lan
+	if [ "$(uci -q get resgw.main.enabled)" = 1 ]; then
+		saved="$(ubus call uci get '{"config":"resgw"}' | /usr/lib/resgw/resgw-config devices)" || return 1
+		lan="$(uci -q get network.lan.device)" || return 1
+		if [ -n "$saved" ] && ! "$FW" hold "$lan" 0 "$saved"; then
+			fail_resgw '网关数据库不可用，防火墙保护安装失败' >&2
+			return 1
+		fi
+	fi
+	fail_resgw '网关数据库不可用，请从备份恢复并检查设备保护' >&2
+	return 1
+}
+
+start_service() {
+	umask 077
+	mkdir -p "$RUN" || return 1
+	chmod 700 "$RUN" || return 1
+	# 保留上一份状态直到后台采集器写出新快照，避免重载期间 LuCI 突然空白。
+	rm -f "$RUN"/status.json.tmp-*
+	printf '%s\n' "$$" > "$RUN/watch.reset"
+	local lan approved k mac port need dir udp=0
+	approved="$(read_plan)" || return 1
+	# 升级旧配置时也不推断设备。撤销最后一个授权即清理全部引流。
+	if [ -z "$approved" ]; then
+		clear_service
+		return
+	fi
+	lan="$(uci -q get network.lan.device)"
+	case "$lan" in
+		''|*[!a-zA-Z0-9_.-]*) fail_resgw '未找到有效的 LAN 设备，请检查 network.lan.device'; return 1 ;;
+	esac
+	"$FW" guard "$lan" 0 "$approved" || { fail_resgw '无法安装防火墙保护，切勿依赖接管'; return 1; }
+	start_status_collector
+	# 新增设备先受独立保护。旧设备在新规则准备好之前仍由原表引流。
+	procd_open_instance monitor
+	procd_set_param command /usr/lib/resgw/watch
+	procd_set_param respawn 3600 2 0
+	procd_close_instance
+	# netifd 初始化会重建策略路由。先保护 LAN，网络就绪事件再安装 UDP 路由并核对 OpenClash 状态。
+	if ! ip link show dev "$lan" >/dev/null 2>&1 ||
+	   { [ "$(uci -q get network.wan)" = interface ] && ! ip -4 route show default | grep -q '^default '; }; then
+		"$FW" hold "$lan" 0 "$approved" || return 1
+		echo '等待 LAN 或上游默认路由就绪，仅阻断已放行设备的外发转发' > "$RUN/error"
+		return 0
+	fi
+	if uci -q get 'firewall.@defaults[0].flow_offloading' | grep -Eiq '^(1|on|true|yes)$' ||
+	   uci -q get 'firewall.@defaults[0].flow_offloading_hw' | grep -Eiq '^(1|on|true|yes)$'; then
+		"$FW" hold "$lan" 0 "$approved" || return 1
+		fail_resgw '请先在防火墙关闭软件和硬件流量分载，再重新应用。现有加速连接可能绕过接管'
+		return 1
+	fi
+
+	chmod 600 /etc/config/resgw
+	/usr/lib/resgw/resgw-config prepare "$approved" > "$RUN/request" 2> "$RUN/check" || {
+		fail_resgw "$(cat "$RUN/check")"
+		return 1
+	}
+	: > "$RUN/plan.new"
+	while read -r k mac port need; do
+		dir="$RUN/$k"
+		if [ "$port" != 0 ]; then
+			if cmp -s "$dir/new.json" "$dir/config.json"; then
+				rm -f "$dir/new.json"
+			elif "$CORE" -t -d "$dir" -f "$dir/new.json" > /dev/null 2>&1; then
+				rm -f "$dir/airport.yaml"
+				mv "$dir/new.json" "$dir/config.json" || return 1
+			else
+				echo '核心拒绝了该设备的配置，请检查代理参数和订阅' > "$dir/error"
+				port=0
+				need=0
+			fi
+		fi
+		if [ "$port" != 0 ]; then
+			rm -f "$dir/error"
+			[ "$need" = 1 ] && udp=1
+		fi
+		echo "$k $mac $port $need" >> "$RUN/plan.new"
+	done < "$RUN/request"
+	mv "$RUN/plan.new" "$RUN/plan" || return 1
+	"$FW" apply "$lan" "$udp" "$approved" || {
+		if [ "$udp" != 1 ] || ! "$FW" apply "$lan" 0 "$approved"; then
+			fail_resgw '引流失败，保护仍在。请检查 nftables 和内核模块'
+			return 1
+		fi
+		logger -t resgw 'UDP 未接管，保持阻断。请检查 kmod-nft-tproxy 和路由表 172'
+	}
+	rm -f "$RUN/error" "$RUN/check"
+	while read -r k mac port need; do
+		[ "$port" != 0 ] || continue
+		dir="$RUN/$k"
+		procd_open_instance "$k"
+		procd_set_param command /usr/lib/resgw/resgw-config launch "$mac"
+		procd_set_param file "$dir/config.json" /usr/lib/resgw/resgw-config /usr/lib/resgw/mihomo
+		procd_set_param respawn 3600 3 5
+		procd_close_instance
+	done < "$RUN/plan"
+	clean_inactive
+}
+
+clean_inactive() {
+	local dir
+	for dir in "$RUN"/d????????????; do
+		[ -d "$dir" ] && [ ! -L "$dir" ] || continue
+		[ -f "$RUN/plan" ] && grep -q "^${dir##*/} " "$RUN/plan" && continue
+		rm -f "$dir/config.json" "$dir/new.json" "$dir/live.json" "$dir/airport.yaml" "$dir/error" "$dir/cache.db" "$dir/control.sock" "$dir/pool.json" "$dir/pool.new"
+		rmdir "$dir" 2>/dev/null || :
+	done
+}
+
+# rc.common 的 restart 先执行 stop。只要仍有放行项，停进程也必须保留两个阻断入口。
+stop_service() {
+	local approved lan
+	approved="$(read_plan)" || return 1
+	if [ -z "$approved" ]; then
+		clear_service
+		return
+	fi
+	lan="$(uci -q get network.lan.device)" || return 1
+	"$FW" hold "$lan" 0 "$approved" || return 1
+}
+
+clear_service() {
+	"$FW" stop || return 1
+	rm -f "$RUN"/endpoints "$RUN"/endpoints.new "$RUN"/first-hop "$RUN"/config.json "$RUN"/new.json "$RUN"/airport.yaml "$RUN"/error "$RUN"/check "$RUN"/plan "$RUN"/request "$RUN"/status.json "$RUN"/status.json.tmp-* "$RUN"/watch.reset
+	clean_inactive
+}
+
+service_triggers() {
+	procd_add_reload_trigger resgw firewall network openclash
+	procd_add_interface_trigger "interface.*" lan /etc/init.d/resgw reload
+	procd_add_interface_trigger "interface.*" wan /etc/init.d/resgw reload
+}

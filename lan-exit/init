@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+START=20
+STOP=12
+USE_PROCD=1
+start_service() {
+    [ -f /etc/lanexit/enabled ] || return 0
+    /etc/lanexit/control setup || logger -t lanexit "waiting for policy routing"
+    procd_open_instance watch
+    procd_set_param command /bin/sh /etc/lanexit/control watch
+    procd_set_param respawn 3600 3 0
+    procd_close_instance
+}

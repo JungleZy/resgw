@@ -1,0 +1,128 @@
+#!/bin/sh
+# 每日只更新规则。下载、解析和数量检查都在候选目录内进行。
+set -eu
+umask 077
+D=/etc/lanexit
+O=/etc/openclash
+T=$O/rule_provider/lanexit
+M=/tmp/lanexit
+R=$O/ResidentialTransit.yaml
+core=$O/core/clash_meta
+cd "$D"
+allowed() {
+    [ -f enabled ] && [ ! -e trial ] && [ ! -e airport ] &&
+    [ "$(uci -q get openclash.config.config_path)" = "$O/config/ResidentialTransit.yaml" ]
+}
+allowed || exit 0
+exec 8>"$M/daily.lock"
+flock -n 8 || exit 0
+log() { logger -t lanexit "rules $*"; }
+fetch() {
+    curl -q -4 -fsS --noproxy '' --socks5-hostname 127.0.0.1:17892 --proto '=https' \
+        -A 'lanexit-rule-refresh/1' --max-filesize 4194304 --connect-timeout 8 --max-time 45 -o "$2" "$1"
+}
+api() {
+    key=$(uci -q get openclash.config.dashboard_password)
+    [ -n "$key" ] || return 1
+    url="$1"
+    shift
+    printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -q -K - --noproxy '*' -fs --max-time 10 "http://127.0.0.1:9090/$url" "$@"
+}
+reload() {
+    api 'configs?force=false' -X PUT -H 'Content-Type: application/json' --data "{\"path\":\"$R\"}" >/dev/null
+}
+primary() {
+    [ "$(api proxies/LAN-Exit | jsonfilter -e '@.now')" = Private-VPS ] &&
+    [ "$(api proxies/ResGW-Auto | jsonfilter -e '@.now')" = Private-VPS ]
+}
+swap() {
+    ruby -e 'a,b=ARGV; tmp=b+".next"; File.unlink(tmp) if File.symlink?(tmp); File.symlink(a,tmp); File.rename(tmp,b)' "$1" "$T/current"
+}
+old=$(readlink "$T/current")
+case "$old" in
+    seed|slot2) next=slot1 ;;
+    slot1) next=slot2 ;;
+    *) exit 1 ;;
+esac
+W=$(mktemp -d "$M/candidate.XXXXXX")
+child=
+changed=0
+done_ok=0
+finish() {
+    if [ -n "$child" ]; then kill "$child" 2>/dev/null || :; wait "$child" 2>/dev/null || :; fi
+    if [ "$changed" = 1 ]; then
+        swap "$old" && reload || log 'reload failed, previous cache retained'
+    fi
+    if [ "$done_ok" = 0 ]; then log 'skipped update, keeping previous version'; fi
+    case "$W" in "$M"/candidate.??????) rm -f "$W"/*.mrs "$W"/config.yaml "$W"/cache.db "$W"/commits "$W"/counts "$W"/live "$W"/core.log "$W"/before "$W"/next; rmdir "$W" 2>/dev/null || : ;; esac
+}
+trap finish EXIT
+trap 'exit 1' HUP INT TERM
+primary
+fetch 'https://api.github.com/repos/MetaCubeX/meta-rules-dat/commits/meta' "$W/commits"
+rev=$(jsonfilter -i "$W/commits" -e '@.sha')
+echo "$rev" | grep -Eq '^[a-f0-9]{40}$'
+if [ "$(cat "$T/current/revision" 2>/dev/null || :)" = "$rev" ]; then done_ok=1; exit 0; fi
+prefix="https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/$rev/geo"
+api providers/rules > "$W/before"
+keys="ai-cn ai-global cn-domains overseas cn-ip lan-ip"
+while read -r k file; do
+    fetch "$prefix/$file.mrs" "$W/$k.mrs"
+    test -s "$W/$k.mrs"
+done <<'LIST'
+ai-cn geosite/category-ai-cn
+ai-global geosite/category-ai-!cn
+cn-domains geosite/cn
+overseas geosite/geolocation-!cn
+cn-ip geoip/cn
+lan-ip geoip/private
+LIST
+# 临时校验实例仅有回环控制端口，没有机场、住宅节点或对外代理监听。
+ruby -ryaml -e '
+d = YAML.load_file(ARGV[0])
+p = d.fetch("rule-providers")
+abort unless p.keys.sort == %w[ai-cn ai-global cn-domains overseas cn-ip lan-ip].sort
+p.each { |k,v| abort unless v["type"] == "file" && v["format"] == "mrs"; v["path"] = "./"+k+".mrs" }
+print YAML.dump({"external-controller"=>"127.0.0.1:17993","mode"=>"rule","allow-lan"=>false,"rule-providers"=>p,"rules"=>d.fetch("rules").map { |s| s.gsub(",LAN-Exit",",REJECT") }})
+' "$R" > "$W/config.yaml"
+! netstat -lnt | grep -q ':17993 ' || exit 1
+"$core" -d "$W" -f "$W/config.yaml" > "$W/core.log" 2>&1 &
+child=$!
+sleep 2
+kill -0 "$child"
+curl -q --noproxy '*' -fs --max-time 3 http://127.0.0.1:17993/providers/rules > "$W/counts"
+kill "$child"
+wait "$child" || :
+child=
+counts() {
+    for k in $keys; do
+        n=$(jsonfilter -i "$1" -e "@.providers['$k'].ruleCount") || return 1
+        case "$n" in ''|0|*[!0-9]*) return 1 ;; esac
+        echo "$k $n"
+    done
+}
+counts "$W/counts" > "$W/next"
+counts "$W/before" > "$W/live"
+awk 'NR==FNR {a[$1]=$2;next} !a[$1] || $2 < .75*a[$1] || $2 > 1.5*a[$1] {bad=1} END {exit (bad || FNR != 6)}' "$W/live" "$W/next"
+[ "$(df -k / | awk 'END{print $4}')" -gt 16384 ]
+exec 9>"$M/lock"
+flock -w 24 9
+allowed && primary && [ "$(readlink "$T/current")" = "$old" ] || exit 1
+mkdir -p "$T/$next"
+[ ! -L "$T/$next" ]
+for k in $keys; do cp "$W/$k.mrs" "$T/$next/$k.mrs"; cmp -s "$W/$k.mrs" "$T/$next/$k.mrs"; done
+echo "$rev" > "$T/$next/revision"
+sync
+changed=1
+swap "$next"
+SAFE_PATHS=/usr/share/openclash:/etc/ssl "$core" -t -d "$O" -f "$R" >"$W/core.log" 2>&1
+reload
+sleep 1
+primary
+api providers/rules > "$W/live"
+counts "$W/live" > "$W/before"
+cmp -s "$W/next" "$W/before"
+nslookup -type=A -retry=1 -timeout=4 www.gstatic.com 127.0.0.1:7874 2>/dev/null | grep -q 'Name:'
+changed=0
+done_ok=1
+log "active $rev, previous $old"

@@ -1,0 +1,31 @@
+#!/bin/sh
+# procd 只在存在放行设备时启动本实例。修复与用户重载共用 rc.common 的服务锁。
+umask 077
+FW=/usr/lib/resgw/firewall
+
+delay=2
+marker=
+while :; do
+	sleep "$delay"
+	reset=$(cat /var/run/resgw/watch.reset 2>/dev/null || :)
+	if [ -n "$reset" ] && [ "$reset" != "$marker" ]; then
+		marker=$reset
+		delay=2
+	fi
+	if "$FW" check; then
+		if /usr/lib/resgw/resgw-config check-relay >/dev/null 2>&1; then
+			delay=2
+			continue
+		fi
+		[ -f /var/run/resgw/error ] && [ "$delay" -lt 8 ] && delay=8
+		# 重新按放行清单生成计划，官方状态失效的设备获得端口 0 并停止旧核心。
+		logger -t resgw 'OpenClash 首跳失效，正在重新核对设备保护'
+	else
+		# 未就绪时避免反复启动。接口事件仍会触发同步。
+		[ -f /var/run/resgw/error ] && [ "$delay" -lt 8 ] && delay=8
+		logger -t resgw '保护、引流表或策略路由异常，正在按保存的设备名单恢复'
+	fi
+	/etc/init.d/resgw reload
+	delay=$((delay * 2))
+	[ "$delay" -le 30 ] || delay=30
+done

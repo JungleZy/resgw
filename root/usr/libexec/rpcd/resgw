@@ -1,0 +1,6 @@
+#!/bin/sh
+# rpcd 通过标准输入传递配置，账号密码不进入进程参数。
+case "$1" in
+	list) echo '{"hop_list":{"data":"s"},"hop_save":{"data":"s"},"hop_switch":{"data":"s"},"hop_test":{"data":"s"},"hop_remove":{"data":"s"},"history":{"data":"s"},"settings":{"data":"s"},"note":{"mac":"s","note":"s","kind":"s"},"save":{"mac":"s","protocol":"s","server":"s","port":"s","username":"s","password":"s","udp":"s","keep":true},"remove":{"mac":"s"},"allow":{"mac":"s"},"revoke":{"mac":"s"}}' ;;
+	call) exec /usr/lib/resgw/resgw-config rpc "$2" ;;
+esac

@@ -1,0 +1,13 @@
+{
+	"luci-app-resgw": {
+		"description": "管理住宅代理网关和订阅凭据",
+		"read": {
+			"ubus": { "file": [ "exec" ], "resgw": [ "history", "hop_list" ] },
+			"file": { "/usr/lib/resgw/resgw-config status": [ "exec" ], "/usr/lib/resgw/resgw-config settings": [ "exec" ] }
+		},
+		"write": {
+			"ubus": { "resgw": [ "settings", "note", "save", "remove", "allow", "revoke", "hop_save", "hop_switch", "hop_test", "hop_remove" ] },
+			"file": { "/etc/init.d/resgw reload": [ "exec" ] }
+		}
+	}
+}

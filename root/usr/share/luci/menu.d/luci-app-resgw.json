@@ -1,0 +1,8 @@
+{
+	"admin/services/resgw": {
+		"title": "住宅代理网关",
+		"order": 45,
+		"action": { "type": "view", "path": "resgw" },
+		"depends": { "acl": [ "luci-app-resgw" ] }
+	}
+}

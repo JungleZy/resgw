@@ -1,0 +1,3 @@
+config gateway 'main'
+	option enabled '0'
+	option relay 'openclash'

@@ -1,0 +1,266 @@
+#!/bin/sh
+# 本机独立看门狗和普通设备出口控制。住宅组永远不参与切换。
+umask 077
+D=/etc/lanexit
+O=/etc/openclash
+R=$O/ResidentialTransit.yaml
+S=$O/config/ResidentialTransit.yaml
+F=/usr/lib/resgw/firewall
+H=$O/custom/openclash_custom_overwrite.sh
+C=$O/lanexit
+M=/tmp/lanexit
+mkdir -p "$M"
+cd "$D" || exit 2
+log() {
+    logger -t lanexit "$*"
+    echo "$(date '+%F %T') $*" >> "$M/events"
+    if [ "$(wc -l < "$M/events")" -gt 300 ]; then tail -150 "$M/events" > "$M/events.new"; mv "$M/events.new" "$M/events"; fi
+}
+now() { cut -d. -f1 /proc/uptime; }
+api() {
+    key=$(uci -q get openclash.config.dashboard_password)
+    [ -n "$key" ] || return 1
+    path="$1"
+    shift
+    printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -q --noproxy '*' -K - --max-time 6 -fs "http://127.0.0.1:9090/$path" "$@"
+}
+get() { api "proxies/$1" | jsonfilter -e '@.now' 2>/dev/null; }
+setgroup() {
+    api proxies/LAN-Exit -X PUT -H 'Content-Type: application/json' --data "{\"name\":\"$1\"}" >/dev/null &&
+    [ "$(get LAN-Exit)" = "$1" ]
+}
+hot() {
+    api 'configs?force=false' -X PUT -H 'Content-Type: application/json' --data "{\"path\":\"$1\"}" >/dev/null
+}
+copy() {
+    cp "$1" "$2.lannew" && chmod "$3" "$2.lannew" && mv -f "$2.lannew" "$2"
+}
+route() {
+    ip -4 rule | grep -Eq '^17895:.*fwmark 0x45e7 lookup 175($|[[:space:]])' &&
+    ip -4 route show table 175 | grep -q '^local default dev lo'
+}
+guard() {
+    if [ -f airport ]; then
+        printf '%s\n' 'flush chain inet lanexit pause' 'add rule inet lanexit pause counter reject with icmp type port-unreachable' | nft -f -
+    else
+        nft flush chain inet lanexit pause
+    fi
+}
+setup() {
+    if ! route; then
+        if ! ip -4 route show table 175 2>/dev/null | grep -q '^local default dev lo'; then
+            ip -4 route add local 0.0.0.0/0 dev lo table 175 || return 1
+        fi
+        if ! ip -4 rule show | grep -q '^17895:'; then
+            ip -4 rule add pref 17895 fwmark 17895 lookup 175 || return 1
+        fi
+        route || return 1
+    fi
+    if ! nft list chain inet lanexit udp_in 2>/dev/null | grep -q 'tproxy ip to :7895'; then
+        nft -f lan.nft || return 1
+    fi
+    guard
+}
+remove_cn() {
+    chain=$(nft -a list chain inet fw4 openclash 2>/dev/null) || return 1
+    h=$(printf '%s\n' "$chain" | awk '/ip daddr @china_ip_route .*return # handle/{print $NF}')
+    case "$h" in
+        '') return 0 ;;
+        *[!0-9]*) return 1 ;;
+    esac
+    nft delete rule inet fw4 openclash handle "$h"
+}
+home() {
+    [ "$(get ResGW-Auto)" = Private-VPS ] || return 1
+    if nft list table inet resgw_guard >/dev/null 2>&1 || [ -s /var/run/resgw/plan ]; then
+        "$F" check || return 1
+        nft list chain inet resgw_guard input_guard | grep -q '0x000045e7' || return 1
+        nft list chain inet resgw local | grep -q '0x000045e7' || return 1
+    fi
+}
+dns() {
+    nslookup -type=A -retry=1 -timeout=4 www.gstatic.com 127.0.0.1:7874 2>/dev/null | grep -q 'Name:'
+}
+web() {
+    curl -q -s -4 --socks5-hostname "127.0.0.1:$1" --noproxy '' --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code}' "$2"
+}
+online() {
+    web "$1" https://www.gstatic.com/generate_204 > "$M/g.$1" &
+    g=$!
+    web "$1" https://chatgpt.com/robots.txt > "$M/a.$1" &
+    a=$!
+    wait "$g"
+    wait "$a"
+    [ "$(cat "$M/g.$1")" = 204 ] || [ "$(cat "$M/a.$1")" = 200 ]
+}
+integrity() {
+    home && route &&
+    nft list chain inet lanexit udp_in | grep -q 'tproxy ip to :7895' &&
+    nft list chain inet lanexit protect | grep -q 'ipv6' &&
+    nft list chain inet fw4 openclash_dns_redirect | grep -q ':7874' &&
+    nft list chain inet fw4 openclash | grep -q 'redirect to :7892' &&
+    ! nft list chain inet fw4 openclash | grep -q '@china_ip_route '
+}
+testline() {
+    [ "$(get LAN-Exit)" = "$1" ] && integrity && dns && online 17892
+}
+fallback() {
+    touch airport || return 1
+    guard || setup || return 1
+    if ! setgroup Airport-Auto; then
+        (cd "$C" && sha256sum -c sums >/dev/null) && hot "$C/backup.yaml" && setgroup Airport-Auto || return 1
+    fi
+    log "AIRPORT $1"
+    [ "$(get ResGW-Auto)" = Private-VPS ]
+}
+restore() {
+    (cd backup && sha256sum -c sums >/dev/null) || { log 'BACKUP_INVALID'; return 1; }
+    log "RESTORE $1"
+    touch "$M/restoring"
+    rm -f enabled trial
+    /etc/init.d/lanexit disable >/dev/null 2>&1 || :
+    copy backup/ResidentialTransit.yaml1 "$S" 600 &&
+    copy backup/ResidentialTransit.yaml0 "$R" 600 &&
+    copy backup/openclash_custom_overwrite.sh2 "$H" 755 &&
+    copy backup/firewall4 "$F" 755 || { log 'COPY_FAILED'; return 1; }
+    # 不覆盖订阅缓存或其他用户刚做的 UCI 更改。
+    uci set openclash.config.china_ip_route=1
+    uci set openclash.config.enable_respect_rules=1
+    uci -q delete openclash.config.enable_meta_sniffer || :
+    uci -q delete openclash.config.enable_meta_sniffer_pure_ip || :
+    uci commit openclash || copy backup/openclash3 /etc/config/openclash 600
+    if ! hot "$R" || ! nft list chain inet fw4 openclash | grep -q '@china_ip_route '; then
+        timeout 80 /etc/init.d/openclash restart >"$M/recover.log" 2>&1 || :
+    fi
+    timeout 32 /etc/init.d/resgw reload >>"$M/recover.log" 2>&1 || :
+    nft delete table inet lanexit 2>/dev/null || :
+    ip -4 rule del pref 17895 fwmark 17895 lookup 175 2>/dev/null || :
+    ip -4 route del local 0.0.0.0/0 dev lo table 175 2>/dev/null || :
+    rm -f airport "$M/restoring"
+    log "ORIGINAL $(get ResGW-Auto)"
+}
+one() {
+    [ -f enabled ] || return 1
+    if [ -f trial ]; then
+        if [ ! -s "$M/deadline" ] || [ "$(now)" -ge "$(cat "$M/deadline")" ]; then
+            restore deadline
+            return 1
+        fi
+    fi
+    if [ ! -f "$M/started" ]; then return 0; fi
+    if ! route || ! nft list table inet lanexit >/dev/null 2>&1; then setup || :; fi
+    group=$(get LAN-Exit)
+    if [ -f airport ]; then
+        [ "$group" = Airport-Auto ] || fallback persisted || :
+        group=Airport-Auto
+    elif [ "$group" = Airport-Auto ]; then
+        fallback dashboard || :
+    else
+        group=Private-VPS
+    fi
+    if testline "$group"; then
+        echo 0 > "$M/fail"
+        echo "$(now) $group" > "$M/lastok"
+        echo $(( $(cat "$M/count" 2>/dev/null || echo 0) + 1 )) > "$M/count"
+        return 0
+    fi
+    fail=$(( $(cat "$M/fail" 2>/dev/null || echo 0) + 1 ))
+    echo "$fail" > "$M/fail"
+    log "FAIL $group $fail"
+    [ "$fail" -ge 3 ] || return 0
+    if [ -f trial ]; then restore health; return 1; fi
+    if [ "$group" = Private-VPS ] || [ ! -f airport ]; then
+        fallback health && echo 0 > "$M/fail"
+    elif [ "$fail" -eq 3 ] && ! get LAN-Exit | grep -q Airport-Auto; then
+        log 'RECOVER_API'
+        timeout 65 /etc/init.d/openclash restart >"$M/recover.log" 2>&1 || :
+    fi
+}
+locked() {
+    ( flock -w 40 9 || exit 1; "$@" ) 9>"$M/lock"
+}
+launch() {
+    [ ! -e enabled ] && [ ! -e airport ] && [ ! -e trial ] || return 1
+    (cd backup && sha256sum -c sums >/dev/null) && (cd "$C" && sha256sum -c sums >/dev/null) && sha256sum -c deploy.sums >/dev/null || return 1
+    cmp -s "$R" backup/ResidentialTransit.yaml0 && cmp -s "$S" backup/ResidentialTransit.yaml1 && cmp -s "$H" backup/openclash_custom_overwrite.sh2 && cmp -s "$F" backup/firewall4 || return 1
+    [ "$(get ResGW-Auto)" = Private-VPS ] && [ -z "$(uci changes openclash)" ] || return 1
+    rm -f "$M/started" "$M/lastok" "$M/fail"
+    echo $(( $(now) + 270 )) > "$M/deadline"
+    touch trial enabled
+    /etc/init.d/lanexit enable 9>&- || return 1
+    setsid /bin/sh /etc/lanexit/control deadline 9>&- </dev/null >>"$M/safety.log" 2>&1 &
+    echo $! > "$M/safety"
+    sleep 1
+    kill -0 "$(cat "$M/safety")" || return 1
+    log 'ARMED 270'
+    copy firewall "$F" 755 && /etc/init.d/resgw reload >"$M/resgw.log" 2>&1 || return 1
+    home || return 1
+    hot "$C/run.yaml" && setgroup Private-VPS || return 1
+    setup && remove_cn || return 1
+    touch "$M/started"
+    /etc/init.d/lanexit start 9>&- || return 1
+    log TRIAL
+}
+commit() {
+    [ -f trial ] && [ -s "$M/lastok" ] && [ ! -f airport ] && [ "$(now)" -lt "$(cat "$M/deadline")" ] || return 1
+    testline Private-VPS && /etc/init.d/lanexit running || return 1
+    copy source.yaml "$S" 600 && copy "$C/run.yaml" "$R" 600 && copy overwrite "$H" 755 || return 1
+    uci set openclash.config.china_ip_route=0 &&
+    uci set openclash.config.enable_respect_rules=0 &&
+    uci set openclash.config.enable_meta_sniffer=1 &&
+    uci set openclash.config.enable_meta_sniffer_pure_ip=1 &&
+    uci commit openclash || return 1
+    [ "$(now)" -lt "$(cat "$M/deadline")" ] && integrity || return 1
+    sync
+    rm -f trial
+    log COMMITTED
+}
+watch() {
+    if [ ! -f trial ] && [ ! -f "$M/started" ]; then
+        touch "$M/started"
+        i=0
+        while [ "$i" -lt 65 ]; do
+            [ -f enabled ] || exit 0
+            [ -n "$(get LAN-Exit)" ] && nft list chain inet fw4 openclash >/dev/null 2>&1 && break
+            sleep 2
+            i=$((i+1))
+        done
+    fi
+    while [ -f enabled ]; do
+        locked one
+        if [ -f enabled ] && [ ! -f trial ] && [ -x "$D/update" ]; then
+            today=$(date +%Y%m%d)
+            if [ "$(date +%H%M | sed 's/^0*//;s/^$/0/')" -ge 415 ] && [ "$(cat "$M/update-day" 2>/dev/null)" != "$today" ]; then
+                echo "$today" > "$M/update-day"
+                /bin/sh "$D/update" >>"$M/daily.log" 2>&1 &
+            fi
+        fi
+        sleep 12
+    done
+}
+primary() {
+    [ -f enabled ] && [ ! -e trial ] && online 17891 && setgroup Private-VPS || return 1
+    if testline Private-VPS; then
+        rm -f airport
+        guard && echo 0 > "$M/fail" && log 'PRIMARY manual'
+    else fallback refused; return 1; fi
+}
+case "$1" in
+    setup) setup ;;
+    launch) locked launch || { log LAUNCH_FAILED; if [ -f trial ]; then locked restore launch; fi; exit 1; } ;;
+    deadline)
+        while [ -f trial ]; do
+            if [ "$(now)" -ge "$(cat "$M/deadline")" ]; then
+                locked one
+                exit
+            fi
+            sleep 2
+        done ;;
+    watch) watch ;;
+    commit) locked commit ;;
+    restore) locked restore manual; /etc/init.d/lanexit stop ;;
+    airport) [ -e enabled ] && [ ! -e trial ] && locked fallback manual ;;
+    vps) locked primary ;;
+    status) echo "LAN=$(get LAN-Exit) ResGW=$(get ResGW-Auto)"; cat "$M/count" "$M/lastok" "$M/fail" 2>/dev/null; tail -8 "$M/events" 2>/dev/null; true ;;
+    *) exit 2 ;;
+esac

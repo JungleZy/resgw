@@ -1,0 +1,12 @@
+#!/bin/sh /etc/rc.common
+START=19
+STOP=89
+USE_PROCD=1
+start_service() {
+	umask 077
+	procd_open_instance
+	procd_set_param command /usr/lib/resgw/resgw-config retention
+	procd_set_param file /usr/lib/resgw/resgw-config
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
